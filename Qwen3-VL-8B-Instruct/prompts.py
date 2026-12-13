@@ -29,21 +29,3 @@ Chỉ trả về một JSON object hợp lệ theo đúng schema, không kèm ma
 
 def format_output_prompt(ocr_text):
     return user_prompt.format(ocr_text or "")
-
-
-def format_modality_prompt(ocr_text, modality="multimodal"):
-    """Format the same label task while restricting the evidence to one modality."""
-    prompt = format_output_prompt(ocr_text)
-    if modality == "multimodal":
-        return prompt
-    if modality == "image_only":
-        return prompt.replace(
-            "Phân loại meme trong ảnh; OCR được cung cấp để hỗ trợ nhưng có thể sai hoặc thiếu:",
-            "Chỉ phân loại meme dựa trên nội dung nhìn thấy trong ảnh. Bỏ qua OCR:",
-        )
-    if modality == "text_only":
-        return prompt.replace(
-            "Phân loại meme trong ảnh; OCR được cung cấp để hỗ trợ nhưng có thể sai hoặc thiếu:",
-            "Chỉ phân loại theo văn bản OCR dưới đây. Không suy luận từ nội dung hình ảnh:",
-        )
-    raise ValueError(f"Unsupported modality: {modality}")

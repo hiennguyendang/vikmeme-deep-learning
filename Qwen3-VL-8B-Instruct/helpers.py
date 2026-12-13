@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from qwen_vl_utils import process_vision_info
 
-from prompts import format_modality_prompt, system_prompt
+from prompts import format_output_prompt, system_prompt
 
 VALID_LABELS = {"harmful", "harmless"}
 VALID_TYPES = {
@@ -25,17 +25,17 @@ def _ocr_text(value):
     return str(value).strip()
 
 
-def _sample_message(image_dir, sample, ocr_text, modality):
+def _sample_message(image_dir, sample, ocr_text):
     image_name = sample.get("image") or sample.get("name")
     if not image_name:
         raise ValueError("Sample is missing its image filename")
     image_path = Path(image_dir) / str(image_name)
-    if modality != "text_only" and not image_path.is_file():
+    if not image_path.is_file():
         raise FileNotFoundError(f"Meme image does not exist: {image_path}")
-    content = []
-    if modality != "text_only":
-        content.append({"type": "image", "image": str(image_path)})
-    content.append({"type": "text", "text": format_modality_prompt(ocr_text, modality)})
+    content = [
+        {"type": "image", "image": str(image_path)},
+        {"type": "text", "text": format_output_prompt(ocr_text)},
+    ]
     return {
         "role": "user",
         "content": content,
@@ -59,21 +59,14 @@ def _example_answer(sample):
     )
 
 
-def get_template_messages(sample, img_dir, examples=None, modality="multimodal"):
-    if modality not in {"multimodal", "image_only", "text_only"}:
-        raise ValueError(f"Unsupported modality: {modality}")
-    system = system_prompt
-    if modality == "image_only":
-        system += "\n\nFor this experiment, use visible image evidence only; ignore OCR."
-    elif modality == "text_only":
-        system += "\n\nFor this experiment, use OCR text only; do not infer visual evidence."
-    messages = [{"role": "system", "content": system}]
+def get_template_messages(sample, img_dir, examples=None):
+    messages = [{"role": "system", "content": system_prompt}]
     for example in examples or []:
         example_ocr = _ocr_text(example.get("text"))
-        messages.append(_sample_message(img_dir, example, example_ocr, modality))
+        messages.append(_sample_message(img_dir, example, example_ocr))
         messages.append({"role": "assistant", "content": _example_answer(example)})
     ocr_text = _ocr_text(sample.get("text"))
-    messages.append(_sample_message(img_dir, sample, ocr_text, modality))
+    messages.append(_sample_message(img_dir, sample, ocr_text))
     return messages
 
 
@@ -166,9 +159,8 @@ def safely_process_sample(
     examples=None,
     max_new_tokens=160,
     max_retries=3,
-    modality="multimodal",
 ):
-    messages = get_template_messages(sample, img_dir, examples, modality)
+    messages = get_template_messages(sample, img_dir, examples)
     last_error = None
     for attempt in range(1, max_retries + 1):
         try:

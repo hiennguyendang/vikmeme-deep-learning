@@ -11,7 +11,7 @@ This is a source-only package for the paper's baselines and ViKmeme. It contains
 | PhoBERT | `PhoBERT/` | Top four encoder layers and classifier fine-tuned. |
 | ResNet-152 | `ResNet/` | `layer4` and classifier fine-tuned. |
 | MemeCLIP | `MemeCLIP/` | CLIP encoders frozen; projection, adapters, and classification head trained. |
-| Qwen3-VL-8B | `Qwen3-VL-8B-Instruct/` | Zero-shot and one-example-per-class prompting; no fine-tuning. |
+| Qwen3-VL-8B | `Qwen3-VL-8B-Instruct/` | Multimodal zero-shot and one-example-per-class prompting over image plus OCR; no fine-tuning. |
 | ViKmeme | `ViKmeme/` | Frozen feature encoders with a trained context-fusion head; trained through Modal. |
 
 “Partial fine-tuning” describes the supervised transformer and ResNet baselines. Majority and Qwen3-VL are not fine-tuned; ViKmeme also freezes its pretrained feature encoders.
@@ -127,5 +127,5 @@ These are the reported single-run test scores. They are included only as a refer
 | ResNet-152 | 24.24% | 51.92% |
 | MemeCLIP | 52.17% | 68.47% |
 | Qwen3-VL zero-shot | 55.88% | 71.28% |
-| Qwen3-VL one-shot | 65.57% | 79.48% |
+| Qwen3-VL few-shot (one example per class) | 65.57% | 79.48% |
 | ViKmeme-BLIP2 | 66.67% | 81.10% |

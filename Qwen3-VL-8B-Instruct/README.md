@@ -34,7 +34,7 @@ python Qwen3-VL-8B-Instruct/eval.py \
 
 For a local model directory, also pass `--model-name <directory> --local-files-only`. Use a fresh `--output` path when changing model, prompt, revision, or shot count; resume metadata prevents silently combining incompatible runs.
 
-The model consumes both the meme image and its OCR text field. Qwen3-VL can also perform visual OCR itself, but this baseline retains the dataset OCR as an explicit prompt input so the task setup remains comparable to the previous runner.
+The runner is multimodal: every example includes both the meme image and its OCR text field in one request. There are no image-only or text-only inference modes. Qwen3-VL can also perform visual OCR itself, but this baseline retains the dataset OCR as an explicit prompt input so the task setup remains comparable to the previous runner.
 
 ## Historical Qwen2.5 files
 

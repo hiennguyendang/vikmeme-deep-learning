@@ -14,7 +14,7 @@ if str(REPO_ROOT) not in sys.path:
 from configs import cfg
 from helpers import safely_process_sample
 from model import load_model_and_processor
-from prompts import format_modality_prompt, system_prompt
+from prompts import format_output_prompt, system_prompt
 
 
 def select_few_shot_examples(train_path, image_dir, shots_per_class, seed):
@@ -79,10 +79,6 @@ def build_parser():
     parser.add_argument("--model-name", default=cfg.model_name)
     parser.add_argument("--revision", default=cfg.model_revision)
     parser.add_argument("--shots-per-class", type=int, default=cfg.shots_per_class)
-    parser.add_argument(
-        "--modality", choices=("multimodal", "image_only", "text_only"),
-        default="multimodal", help="Restrict evidence to image or OCR for modality ablations.",
-    )
     parser.add_argument("--max-new-tokens", type=int, default=cfg.max_new_tokens)
     parser.add_argument("--max-retries", type=int, default=cfg.max_retries)
     parser.add_argument("--max-samples", type=int, default=None)
@@ -111,13 +107,8 @@ def main(args=None):
     )
     predictions_by_id = _read_existing(args.output) if args.resume else {}
     metadata_path = args.output.with_name(f"{args.output.stem}_metadata.json")
-    modality_instruction = {
-        "multimodal": "",
-        "image_only": "\n\nFor this experiment, use visible image evidence only; ignore OCR.",
-        "text_only": "\n\nFor this experiment, use OCR text only; do not infer visual evidence.",
-    }[args.modality]
     prompt_hash = hashlib.sha256(
-        (system_prompt + modality_instruction + format_modality_prompt("", args.modality)).encode("utf-8")
+        (system_prompt + format_output_prompt("")).encode("utf-8")
     ).hexdigest()
     metadata = {
         "model_name": args.model_name,
@@ -125,7 +116,6 @@ def main(args=None):
         "test_file": str(test_file),
         "train_file": str(train_file) if args.shots_per_class else None,
         "shots_per_class": int(args.shots_per_class),
-        "modality": args.modality,
         "few_shot_train_images": [str(item.get("image") or item.get("name")) for item in few_shot_examples],
         "seed": int(args.seed),
         "max_new_tokens": int(args.max_new_tokens),
@@ -141,7 +131,7 @@ def main(args=None):
                 "Use --no-resume or choose a new --output path."
             )
         previous = json.loads(metadata_path.read_text(encoding="utf-8"))
-        keys = ("model_name", "revision", "shots_per_class", "modality", "seed", "max_new_tokens", "prompt_sha256")
+        keys = ("model_name", "revision", "shots_per_class", "seed", "max_new_tokens", "prompt_sha256")
         changed = [key for key in keys if previous.get(key) != metadata.get(key)]
         if changed:
             raise ValueError(
@@ -174,7 +164,6 @@ def main(args=None):
             examples=few_shot_examples,
             max_new_tokens=args.max_new_tokens,
             max_retries=args.max_retries,
-            modality=args.modality,
         )
         predictions_by_id[sample_id] = prediction
         ordered = [
