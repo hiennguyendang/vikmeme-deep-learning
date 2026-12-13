@@ -15,7 +15,7 @@ from vikmeme.notes import parse_entities, sanitize_note
 from vikmeme.prompts import entity_prompt, note_prompt
 from vikmeme.report import summarize, write_tables
 from vikmeme.retrieval import _Cached, _Throttle, format_evidence, gather_evidence, gather_evidence_parallel
-from vikmeme.train import TrainConfig, build_tensors, split_overrides, train_one
+from vikmeme.train import TrainConfig, build_tensors, evaluate_checkpoint, split_overrides, train_one
 
 
 # ------------------------------------------------------------------ data
@@ -186,11 +186,15 @@ def test_end_to_end_training_and_report(tmp_path):
             feats.setdefault(key, {}).update(table)
     for exp_name in ("E1_memeblip2", "E6_full"):
         exp = EXPERIMENTS[exp_name]
-        data = {k: build_tensors(v, feats, exp) for k, v in splits.items()}
+        data = {k: build_tensors(splits[k], feats, exp) for k in ("train", "dev")}
+        test_data = {"test": build_tensors(splits["test"], feats, exp)}
         for seed in (0, 1):
-            res = train_one(exp, data, seed=seed, tc=TrainConfig(lr=1e-3, epochs=3, batch_size=16))
             d = tmp_path / exp_name
             d.mkdir(exist_ok=True)
+            checkpoint = d / f"seed{seed}.pt"
+            res = train_one(exp, data, seed=seed, tc=TrainConfig(lr=1e-3, epochs=3, batch_size=16),
+                            checkpoint_path=checkpoint)
+            res.update(evaluate_checkpoint(exp, test_data, checkpoint))
             (d / f"seed{seed}.json").write_text(json.dumps(res, default=float))
             assert len(res["test_predictions"]) == 21
     from vikmeme.report import load_results
@@ -210,12 +214,13 @@ def test_training_is_deterministic():
         for key, table in f.items():
             feats.setdefault(key, {}).update(table)
     exp = EXPERIMENTS["E6_full"]
-    data = {k: build_tensors(v, feats, exp) for k, v in splits.items()}
+    data = {k: build_tensors(splits[k], feats, exp) for k in ("train", "dev")}
     tc = TrainConfig(lr=1e-3, epochs=2)
     hp = {"p_know_drop": 0.3, "d": 256}
     a = train_one(exp, data, seed=3, tc=tc, head_overrides=hp)
     b = train_one(exp, data, seed=3, tc=tc, head_overrides=hp)
-    assert a["test_predictions"] == b["test_predictions"]
+    assert a["dev"] == b["dev"]
+    assert a["dev_threshold"] == b["dev_threshold"]
 
 
 def test_experiment_registry_consistent():
@@ -257,17 +262,21 @@ def test_custom_settings_train_and_report(tmp_path):
         for key, table in f.items():
             feats.setdefault(key, {}).update(table)
     exp = EXPERIMENTS["E6_full"]
-    data = {k: build_tensors(v, feats, exp) for k, v in splits.items()}
+    data = {k: build_tensors(splits[k], feats, exp) for k in ("train", "dev")}
+    test_data = {"test": build_tensors(splits["test"], feats, exp)}
     from dataclasses import replace
 
     from vikmeme.report import load_results
     settings = {"d": 64, "p_pre": 0.6, "class_weight": "sqrt", "epochs": 2}
     for row, over in (("E6_full", {}), ("E6_full__small", settings)):
         train_kw, head_kw = split_overrides({"epochs": 2, **over})
-        r = train_one(exp, data, seed=0, tc=replace(TrainConfig(), **train_kw), head_overrides=head_kw)
+        checkpoint = tmp_path / row / "seed0.pt"
+        checkpoint.parent.mkdir()
+        r = train_one(exp, data, seed=0, tc=replace(TrainConfig(), **train_kw), head_overrides=head_kw,
+                      checkpoint_path=checkpoint)
+        r.update(evaluate_checkpoint(exp, test_data, checkpoint))
         assert 0.05 <= r["dev_threshold"] <= 0.95
         r.update(experiment=row, base_experiment="E6_full", overrides=over)
-        (tmp_path / row).mkdir()
         (tmp_path / row / "seed0_lr0.0001.json").write_text(json.dumps(r, default=float))
     assert r["head_config"]["d"] == 64 and r["class_weight_mode"] == "sqrt"
     rows = summarize(load_results(tmp_path))
@@ -286,7 +295,7 @@ def test_knowledge_dropout_only_in_training():
     assert not torch.allclose(a, b)        # eval: knowledge is used
 
 
-def test_gate_learns_with_lr_multiplier():
+def test_gate_learns_with_lr_multiplier(tmp_path):
     splits, feats = {}, {}
     for k, (name, n) in enumerate((("train", 60), ("dev", 21), ("test", 21))):
         splits[name], f = _fake_split(n, k)
@@ -296,8 +305,11 @@ def test_gate_learns_with_lr_multiplier():
     data = {k: build_tensors(v, feats, exp) for k, v in splits.items()}
     gates = {}
     for mult in (1.0, 30.0):
-        r = train_one(exp, data, seed=0, tc=TrainConfig(lr=3e-4, epochs=30, gate_lr_mult=mult))
-        gates[mult] = np.mean([p["gate"] for p in r["test_predictions"]])
+        checkpoint = tmp_path / f"gate_{mult:g}.pt"
+        train_one(exp, data, seed=0, tc=TrainConfig(lr=3e-4, epochs=30, gate_lr_mult=mult),
+                  checkpoint_path=checkpoint)
+        evaluated = evaluate_checkpoint(exp, data, checkpoint)
+        gates[mult] = np.mean([p["gate"] for p in evaluated["test_predictions"]])
     init = 1 / (1 + math.exp(2.0))
     moved_1, moved_30 = abs(gates[1.0] - init), abs(gates[30.0] - init)
     assert moved_1 < 0.005                          # without the multiplier the gate barely moves
@@ -414,7 +426,7 @@ def replace_cfg(cfg, **kw):
     return replace(cfg, **kw)
 
 
-def test_memeclip_training_recipe_and_learning():
+def test_memeclip_training_recipe_and_learning(tmp_path):
     from vikmeme.train import default_train_config
     tc = default_train_config("memeclip", 30)
     assert (tc.epochs, tc.batch_size, tc.lr, tc.schedule, tc.grad_clip) == (10, 16, 1e-4, "constant", None)
@@ -424,7 +436,9 @@ def test_memeclip_training_recipe_and_learning():
         assert exp.backbone == "memeclip" and "clip_prompts" in required_features([name])
         data = _fake_data(name, sizes=(40, 1, 1))
         data["dev"] = data["test"] = data["train"]        # can the head fit its training set?
-        res = train_one(exp, data, seed=0, tc=replace_cfg(tc, lr=1e-3, epochs=40))
+        checkpoint = tmp_path / f"{name}.pt"
+        res = train_one(exp, data, seed=0, tc=replace_cfg(tc, lr=1e-3, epochs=40), checkpoint_path=checkpoint)
+        res.update(evaluate_checkpoint(exp, data, checkpoint))
         assert res["backbone"] == "memeclip" and len(res["test_predictions"]) == 40
         assert res["test"]["auroc"] > 0.9
     assert "type" in res["test"] and "gate" in res["test_predictions"][0]
@@ -442,11 +456,14 @@ def test_memeclip_rows_mirror_memeblip2_rows():
                                                                             ec.class_weight), c
 
 
-def test_xgate_is_meme_dependent_after_training():
+def test_xgate_is_meme_dependent_after_training(tmp_path):
     """The content-aware gate must differ across memes; the old gate's tiny inputs keep it uniform."""
     data = _fake_data("E6_full")
     spread = {}
     for name in ("E6_full", "blip2_full_xgate"):
-        r = train_one(EXPERIMENTS[name], data, seed=0, tc=TrainConfig(lr=3e-4, epochs=20))
+        exp = EXPERIMENTS[name]
+        checkpoint = tmp_path / f"{name}.pt"
+        train_one(exp, data, seed=0, tc=TrainConfig(lr=3e-4, epochs=20), checkpoint_path=checkpoint)
+        r = evaluate_checkpoint(exp, data, checkpoint)
         spread[name] = np.std([p["gate"] for p in r["test_predictions"]])
     assert spread["blip2_full_xgate"] > 5 * spread["E6_full"]

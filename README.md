@@ -105,8 +105,8 @@ The paper's main method uses projected concatenation (`E8_concat`) and reports a
 ```bash
 cd ViKmeme
 modal run modal_app.py --stage kb,entities,retrieve,notes,features --run full
-modal run modal_app.py --stage train,report --run full \
-  --only E8_concat --params "p_know_drop=0.1" --name paper_main
+modal run modal_app.py --stage train --run full --only E8_concat --params "p_know_drop=0.1" --name paper_main
+modal run modal_app.py --stage evaluate,report --run full --only E8_concat --name paper_main
 ```
 
 The pipeline expects data to have been uploaded to the Modal volume. A fresh end-to-end run can regenerate metrics, but external retrieval responses, model-library versions, and hardware can change its outputs.

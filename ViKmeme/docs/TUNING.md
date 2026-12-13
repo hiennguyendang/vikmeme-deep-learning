@@ -16,7 +16,7 @@ The pipeline must have run once up to the `features` stage (README section 3), o
 shared export (README section 3b). Check that a plain training run works:
 
 ```bash
-modal run modal_app.py --stage train,report --run full --only E6_full --seeds 0,1,2
+modal run modal_app.py --stage train,evaluate,report --run full --only E6_full --seeds 0,1,2
 ```
 
 This gives you the **reference row** `E6_full` (default settings). Everything you try later is compared
@@ -25,8 +25,9 @@ against it.
 ## 2. Trying a settings set
 
 ```bash
-modal run modal_app.py --stage train,report --run full --only E6_full \
+modal run modal_app.py --stage train --run full --only E6_full \
     --params "d=512,p_pre=0.6" --name small_head --seeds 0,1,2
+modal run modal_app.py --stage evaluate,report --run full --only E6_full --name small_head --seeds 0,1,2
 ```
 
 | Option | Meaning |

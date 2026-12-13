@@ -75,10 +75,11 @@ modal run modal_app.py --stage all --run full
 | 3 | `modal run modal_app.py --stage retrieve --run full` | Lexicon matching, Vietnamese Wikipedia and Serper search. Wikipedia is looked up by exact title in batches of 20; ≤3 Serper queries per meme. All responses are cached. | CPU, about 4–5 min (measured: 262 s) |
 | 4 | `modal run modal_app.py --stage notes --run full` | Qwen3-VL-8B writes the context notes. There are **6 variants**: noret, full, and minus_{slang,toxic,wiki,web}. All 3,210 notes go to vLLM as one batch. | H100, about 6 min (measured: 3 min of generation + model load) |
 | 5 | `modal run modal_app.py --stage features --run full` | Frozen BLIP-2, CLIP ViT-L/14 (for MemeCLIP) and ViSoBERT features, cached as `.pt` files. If the BLIP-2/ViSoBERT features already exist, only the missing CLIP ones are computed. | H100, about 1–2 min |
-| 6 | `modal run modal_app.py --stage train --run full` | 24 experiments (13 MemeBLIP2 + 11 MemeCLIP), 1 seed, 1 lr (see `--seeds`/`--lr`). The experiments run in parallel containers. Rows already trained are skipped. | CPU, about 1–2 min |
-| 7 | `modal run modal_app.py --stage report --run full` | Builds the results tables. | CPU, about 1 min |
+| 6 | `modal run modal_app.py --stage train --run full` | 24 experiments (13 MemeBLIP2 + 11 MemeCLIP), 1 seed, 1 lr (see `--seeds`/`--lr`). Training uses train data and selects checkpoints by dev AUROC, then dev macro F1. Current completed rows are skipped. | CPU, about 1–2 min |
+| 7 | `modal run modal_app.py --stage evaluate --run full` | Loads the selected checkpoints and computes final metrics in a separate stage. | CPU, about 1 min |
+| 8 | `modal run modal_app.py --stage report --run full` | Builds the results tables from the completed evaluation records. | CPU, about 1 min |
 
-Measured on 2026-11-28: stages 3–7 took **12.5 minutes** in total, with a warm model cache on the Volume.
+Measured on 2026-11-28: stages 3–8 took **12.5 minutes** in total, with a warm model cache on the Volume.
 
 Useful options:
 - `--only E1_memeblip2,E6_full` trains only those experiments (stage `train`).
@@ -91,7 +92,7 @@ Useful options:
 ### 3b. Reuse the knowledge and features instead of regenerating them
 
 Stages 1–5 (KB, entities, retrieval, notes, features) only need to run **once**. On the same Modal
-account they are skipped automatically afterwards, so later work is just `train` + `report` (minutes, CPU).
+account they are skipped automatically afterwards, so later work is just `train` + `evaluate` + `report` (minutes, CPU).
 
 To hand them to someone with **another Modal account** (so both use identical notes and features, and
 the web results do not drift):
@@ -102,7 +103,7 @@ modal run modal_app.py --stage export --run full            # -> artifacts/full/
 
 # on the other account (after `--stage upload` of the dataset):
 modal run modal_app.py --stage import --run full --data-dir artifacts/full
-modal run modal_app.py --stage train,report --run full      # starts directly at training
+modal run modal_app.py --stage train,evaluate,report --run full      # starts directly at training
 ```
 
 `artifacts/` is git-ignored because it is derived from the dataset; share it the same way as the data.
@@ -113,7 +114,8 @@ You choose the settings and the seeds; nothing is searched automatically. Each s
 and its own row in the report:
 
 ```bash
-modal run modal_app.py --stage train,report --run full --only E6_full --params "d=512,p_pre=0.6" --name small_head --seeds 0,1,2
+modal run modal_app.py --stage train --run full --only E6_full --params "d=512,p_pre=0.6" --name small_head --seeds 0,1,2
+modal run modal_app.py --stage evaluate,report --run full --only E6_full --name small_head --seeds 0,1,2
 ```
 
 Each run takes about a minute on CPU. The report's first table shows **dev** results, which is what you
@@ -123,7 +125,7 @@ default and values to try, how many seeds to use, a step-by-step routine, and wh
 
 ## 5. Getting the results
 
-`report` prints the table and saves it locally to `results/full/summary.md`. To download everything (per-run JSONs with test predictions, `summary.csv`, the generated notes, and the evidence):
+`report` prints the table and saves it locally to `results/full/summary.md`. To download everything (per-run JSONs with predictions, `summary.csv`, the generated notes, and the evidence):
 
 ```bash
 modal volume get vikmeme /runs/full/results ./results/full
@@ -170,7 +172,7 @@ batch 16, constant lr). The knowledge module and its settings are identical to t
 | memeclip_no_mt | full, binary only | E9 |
 
 To train only the MemeCLIP rows on a run whose MemeBLIP2 rows are done:
-`modal run modal_app.py --stage features,train,report --run full` (finished rows are skipped), or
+`modal run modal_app.py --stage features,train,evaluate,report --run full` (finished rows are skipped), or
 `--only memeclip,memeclip_full` for just the two main rows.
 
 Report one table per backbone. The plug-in claim is "full beats the plain backbone" and "full beats
@@ -189,7 +191,7 @@ The main claims to check are E6 > E1 (the method beats MemeBLIP2) and E6 > E3 (t
 /runs/<run>/knowledge/evidence.jsonl            retrieved evidence per meme
 /runs/<run>/knowledge/notes_<variant>.jsonl     context notes (+ raw VLM output, removed verdict sentences)
 /runs/<run>/features/*.pt                       cached frozen features
-/runs/<run>/results/<experiment>/seed*_lr*.json per-run metrics + test predictions
+/runs/<run>/results/<experiment>/seed*_lr*.json per-run metrics + final predictions
 /runs/<run>/results/summary.{md,csv}            final tables
 ```
 

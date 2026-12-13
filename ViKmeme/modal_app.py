@@ -7,7 +7,7 @@ Usage (see README.md for the full guide):
     modal run modal_app.py --stage all --run full
     modal run modal_app.py --stage train --run full --only E6_full,E1_memeblip2
 
-Stages, in order: kb -> entities -> retrieve -> notes -> features -> train -> report
+Stages, in order: kb -> entities -> retrieve -> notes -> features -> train -> evaluate -> report
 (`all` runs every stage in order. `upload` is separate and only needed once per Modal account.)
 Every stage skips work that is already on the Volume. Pass --force to redo it.
 
@@ -20,6 +20,7 @@ Training uses one seed and one lr by default. Add more explicitly: --seeds 0,1,2
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -336,9 +337,9 @@ def features(run_name: str, force: bool = False) -> dict:
     return {"encoded": done}
 
 
-def _load_experiment_data(run, exp_name: str) -> dict:
+def _load_experiment_data(run, exp_name: str, include_test: bool = False) -> dict:
     from vikmeme.config import DATA_DIR
-    from vikmeme.data import load_all
+    from vikmeme.data import load_split, subsample
     from vikmeme.experiments import EXPERIMENTS, required_features
     from vikmeme.features import load_features
     import torch
@@ -351,7 +352,11 @@ def _load_experiment_data(run, exp_name: str) -> dict:
         if not p.exists():
             raise FileNotFoundError(f"{p} missing - run the earlier stages first (see README)")
         feats[name] = load_features(p)
-    splits = load_all(DATA_DIR, run.max_memes_per_split)
+    split_names = ("test",) if include_test else ("train", "dev")
+    splits = {
+        split: subsample(load_split(DATA_DIR, split), run.max_memes_per_split)
+        for split in split_names
+    }
     data = {k: build_tensors(v, feats, EXPERIMENTS[exp_name]) for k, v in splits.items()}
     if "clip_prompts" in feats:       # MemeCLIP: cosine classifier starts from CLIP prompt embeddings
         data["prompt_weight"] = torch.stack([feats["clip_prompts"][c] for c in ("harmless", "harmful")])
@@ -371,7 +376,7 @@ def train_experiment(run_name: str, exp_name: str, force: bool = False,
 
     from vikmeme.config import get_run
     from vikmeme.experiments import EXPERIMENTS, required_features
-    from vikmeme.train import default_train_config, split_overrides, train_one
+    from vikmeme.train import TRAINING_PROTOCOL, default_train_config, split_overrides, train_one
 
     run = get_run(run_name)
     exp = EXPERIMENTS[exp_name]
@@ -397,19 +402,62 @@ def train_experiment(run_name: str, exp_name: str, force: bool = False,
     for seed in (seeds or run.seeds):
         for lr in lrs:
             p = out_dir / f"seed{seed}_lr{lr:g}.json"
-            if not force and not _stale(p, *feat_paths):   # done already (redone automatically if features changed)
-                continue
-            res = train_one(exp, data, seed=seed, tc=replace(base, lr=lr), head_overrides=head_kw)
+            checkpoint_path = p.with_suffix(".pt")
+            if not force and checkpoint_path.is_file() and not _stale(p, *feat_paths):
+                try:
+                    previous = json.loads(p.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    previous = {}
+                if previous.get("training_protocol") == TRAINING_PROTOCOL:
+                    continue
+            res = train_one(exp, data, seed=seed, tc=replace(base, lr=lr), head_overrides=head_kw,
+                            checkpoint_path=checkpoint_path)
             res["experiment"] = out_name
             res["base_experiment"] = exp_name
             res["overrides"] = overrides
             p.write_text(json.dumps(res, ensure_ascii=False, indent=1, default=float), encoding="utf-8")
-            # Only DEV numbers are printed here: choose settings on dev; test is in the report.
             print(f"{out_name} seed={seed} lr={lr:g}: best_epoch={res['best_epoch']} "
                   f"dev_auroc={res['dev']['auroc']:.3f} dev_f1w@thr={res['dev_at_dev_threshold']['f1_w']:.3f}")
             n_new += 1
     vol.commit()
     return {"experiment": out_name, "new_runs": n_new}
+
+
+@app.function(image=torch_image, volumes=VOLS, cpu=4, memory=8192, timeout=3600)
+def evaluate_experiment(run_name: str, exp_name: str, out_name: str = "", force: bool = False,
+                        seeds: tuple = (), lrs: tuple = ()) -> dict:
+    from vikmeme.config import get_run
+    from vikmeme.experiments import EXPERIMENTS
+    from vikmeme.train import TRAINING_PROTOCOL, evaluate_checkpoint
+
+    run = get_run(run_name)
+    exp = EXPERIMENTS[exp_name]
+    out_name = out_name or exp_name
+    out_dir = Path(run.results_dir) / out_name
+    data = _load_experiment_data(run, exp_name, include_test=True)
+    n_new = 0
+    wanted_seeds = set(seeds or run.seeds)
+    for record_path in sorted(out_dir.glob("seed*_lr*.json")):
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        if record.get("training_protocol") != TRAINING_PROTOCOL:
+            raise RuntimeError(f"{record_path} must be retrained with the current training pipeline first")
+        if int(record["seed"]) not in wanted_seeds:
+            continue
+        if lrs and not any(math.isclose(float(record["lr"]), lr) for lr in lrs):
+            continue
+        checkpoint_path = out_dir / record.get("checkpoint_file", record_path.with_suffix(".pt").name)
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"{checkpoint_path} missing; run the train stage first")
+        if not force and "test" in record:
+            continue
+        evaluated = evaluate_checkpoint(exp, data, checkpoint_path, device="cpu")
+        record.update(evaluated)
+        record_path.write_text(json.dumps(record, ensure_ascii=False, indent=1, default=float), encoding="utf-8")
+        print(f"{out_name} seed={record['seed']} lr={record['lr']:g}: test_f1w={record['test']['f1_w']:.3f} "
+              f"test_harmful_f1={record['test']['harmful_f1']:.3f}")
+        n_new += 1
+    vol.commit()
+    return {"experiment": out_name, "new_evaluations": n_new}
 
 
 @app.function(image=torch_image, volumes=VOLS, timeout=600)
@@ -423,6 +471,8 @@ def make_report(run_name: str) -> str:
     results = load_results(run.results_dir)
     if not results:
         raise RuntimeError(f"no results under {run.results_dir}; run the train stage first")
+    if any("test" not in result for result in results):
+        raise RuntimeError(f"final evaluation is missing under {run.results_dir}; run the evaluate stage first")
     # Warn about rows trained on features that have since been recomputed.
     stale = set()
     for p in Path(run.results_dir).glob("*/seed*.json"):
@@ -448,7 +498,7 @@ def run_tests() -> int:
 
 
 # ============================================================================ CLI
-STAGES =("kb", "entities", "retrieve", "notes", "features", "train", "report")
+STAGES = ("kb", "entities", "retrieve", "notes", "features", "train", "evaluate", "report")
 
 
 def _upload(data_dir: str) -> None:
@@ -518,7 +568,7 @@ def _import(run: str, src_dir: str) -> None:
                 batch.put_file(f, f"{remote.format(run=run)}/{f.name}")
         print(f"  uploaded {len(files)} file(s) to {remote.format(run=run)}")
         time.sleep(1.5)  # strictly increasing modification times, group by group
-    print(f"Imported {src} into volume '{VOLUME_NAME}'. Next: modal run modal_app.py --stage train,report --run {run}")
+    print(f"Imported {src} into volume '{VOLUME_NAME}'. Next: modal run modal_app.py --stage train,evaluate,report --run {run}")
 
 
 def _parse_params(text: str) -> dict:
@@ -561,8 +611,11 @@ def main(stage: str = "all", run: str = "smoke", data_dir: str = "", only: str =
         raise SystemExit("--params needs a --name for this settings set, e.g. --name small_head")
     if name and not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
         raise SystemExit("--name may only use letters, digits, '_' and '-' (max 40 characters)")
-    if (overrides or name) and "train" not in [s.strip() for s in stage.split(",")]:
-        raise SystemExit("--params/--name only apply to the train stage")
+    requested_stages = {s.strip() for s in stage.split(",")}
+    if overrides and "train" not in requested_stages:
+        raise SystemExit("--params only apply to the train stage")
+    if name and not requested_stages.intersection({"train", "evaluate"}):
+        raise SystemExit("--name applies to the train or evaluate stage")
     if stage == "export":   # --data-dir = destination folder (default artifacts/<run>)
         _export(run, data_dir)
         return
@@ -611,6 +664,14 @@ def main(stage: str = "all", run: str = "smoke", data_dir: str = "", only: str =
             jobs = [(run, e, force, json.dumps(overrides), f"{e}__{name}" if name else "", seed_list, lr_list)
                     for e in exps]
             for r in train_experiment.starmap(jobs):
+                print(r)
+        elif s == "evaluate":
+            exps = [e.strip() for e in only.split(",") if e.strip()] or list(cfg.experiments) or list(EXPERIMENTS)
+            unknown = [e for e in exps if e not in EXPERIMENTS]
+            if unknown:
+                raise SystemExit(f"unknown experiments {unknown}. Known: {list(EXPERIMENTS)}")
+            jobs = [(run, e, f"{e}__{name}" if name else "", force, seed_list, lr_list) for e in exps]
+            for r in evaluate_experiment.starmap(jobs):
                 print(r)
         elif s == "report":
             md = make_report.remote(run)

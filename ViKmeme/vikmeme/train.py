@@ -1,19 +1,10 @@
-"""Train and evaluate the head on cached features.
-
-Protocol per (experiment, seed, hyper-parameters):
-  * Train on `train`.
-  * After every epoch, evaluate on `dev` and keep the epoch with the best dev AUROC
-    (MemeBLIP2's selection rule). Ties, and the NaN AUROC of tiny smoke splits, fall back to dev macro F1.
-  * At that epoch, also pick the decision threshold that maximises dev weighted F1
-    (`dev_threshold`). Test metrics are reported both at 0.5 (`test`) and at the dev threshold
-    (`test_at_dev_threshold`).
-The test set is never used for any choice.
-"""
+"""Train heads on cached features and select checkpoints from development metrics."""
 from __future__ import annotations
 
 import math
 import random
 from dataclasses import asdict, dataclass, fields, replace
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -45,6 +36,7 @@ class TrainConfig:
 # Published MemeCLIP training (official configs.py / main.py): AdamW lr 1e-4, wd 1e-4, batch 16,
 # 10 epochs, constant lr, no grad clipping, checkpoint on best val AUROC.
 MEMECLIP_EPOCHS = 10
+TRAINING_PROTOCOL = "train_dev_selection_v1"
 
 
 def default_train_config(backbone: str, run_epochs: int) -> "TrainConfig":
@@ -141,9 +133,10 @@ def _class_weight(mode: str, y: torch.Tensor) -> torch.Tensor | None:
 
 
 def train_one(exp: Experiment, data: dict[str, dict], seed: int, tc: TrainConfig = TrainConfig(),
-              head_overrides: dict | None = None, device: str = "cpu") -> dict:
+              head_overrides: dict | None = None, device: str = "cpu",
+              checkpoint_path: str | Path | None = None) -> dict:
     set_seed(seed)
-    tr, dv, te = data["train"], data["dev"], data["test"]
+    tr, dv = data["train"], data["dev"]
     cfg = replace(HeadConfig(
         d_img=tr["img"].shape[1], d_txt=tr["txt"].shape[1],
         d_know=tr["know"].shape[1] if tr["know"] is not None else None,
@@ -205,24 +198,62 @@ def train_one(exp: Experiment, data: dict[str, dict], seed: int, tc: TrainConfig
         if best["key"] is None or key > best["key"]:
             thr = best_threshold(dv["y_bin"].numpy(), dev_pred["prob"], metric="f1_w")
             dev_tuned = binary_metrics(dv["y_bin"].numpy(), dev_pred["prob"], thr, score=dev_pred["score"])
-            test_m, test_pred = evaluate(model, te, device)
-            test_tuned = binary_metrics(te["y_bin"].numpy(), test_pred["prob"], thr, score=test_pred["score"])
-            best = {"key": key, "epoch": epoch, "dev": dev_m, "dev_tuned": dev_tuned, "threshold": thr,
-                    "test": test_m, "test_tuned": test_tuned, "test_pred": test_pred}
+            best = {
+                "key": key,
+                "epoch": epoch,
+                "dev": dev_m,
+                "dev_tuned": dev_tuned,
+                "threshold": thr,
+                "state_dict": {name: value.detach().cpu().clone() for name, value in model.state_dict().items()},
+            }
 
-    tp = best["test_pred"]
+    if checkpoint_path is not None:
+        checkpoint_path = Path(checkpoint_path)
+        checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "model_state_dict": best["state_dict"],
+                "head_config": asdict(cfg),
+                "best_epoch": best["epoch"],
+                "training_protocol": TRAINING_PROTOCOL,
+                "selection_metric": "dev_auroc_then_macro_f1",
+                "dev_threshold": best["threshold"],
+            },
+            checkpoint_path,
+        )
     return {
         "experiment": exp.name, "backbone": exp.backbone, "seed": seed, "lr": tc.lr, "epochs": tc.epochs,
+        "training_protocol": TRAINING_PROTOCOL,
         "train_config": asdict(tc), "head_config": asdict(cfg), "class_weight_mode": cw_mode,
-        "best_epoch": best["epoch"], "dev": best["dev"], "test": best["test"],
+        "best_epoch": best["epoch"], "dev": best["dev"],
         "dev_threshold": best["threshold"], "dev_at_dev_threshold": best["dev_tuned"],
-        "test_at_dev_threshold": best["test_tuned"],
         "n_params": sum(p.numel() for p in model.parameters() if p.requires_grad),
+        "checkpoint_file": checkpoint_path.name if checkpoint_path is not None else None,
+    }
+
+
+def evaluate_checkpoint(exp: Experiment, data: dict[str, dict], checkpoint_path: str | Path,
+                        device: str = "cpu") -> dict:
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    if checkpoint.get("training_protocol") != TRAINING_PROTOCOL:
+        raise ValueError(f"{checkpoint_path} was not produced by the current training pipeline")
+    cfg = HeadConfig(**checkpoint["head_config"])
+    model = build_head(exp.backbone, cfg, data.get("prompt_weight")).to(device)
+    model.load_state_dict(checkpoint["model_state_dict"])
+
+    test = data["test"]
+    test_metrics, test_pred = evaluate(model, test, device, threshold=0.5)
+    threshold = float(checkpoint["dev_threshold"])
+    test_tuned = binary_metrics(test["y_bin"].numpy(), test_pred["prob"], threshold,
+                                score=test_pred["score"])
+    return {
+        "test": test_metrics,
+        "test_at_dev_threshold": test_tuned,
         "test_predictions": [
-            {"image": i, "y": int(y), "prob": float(p), "score": float(tp["score"][k]),
-             **({"gate": float(tp["gate"][k])} if "gate" in tp else {}),
-             **({"type_pred": int(tp["type_pred"][k]), "target_pred": int(tp["target_pred"][k])}
-                if "type_pred" in tp else {})}
-            for k, (i, y, p) in enumerate(zip(te["ids"], te["y_bin"].tolist(), tp["prob"]))
+            {"image": image, "y": int(label), "prob": float(prob), "score": float(test_pred["score"][index]),
+             **({"gate": float(test_pred["gate"][index])} if "gate" in test_pred else {}),
+             **({"type_pred": int(test_pred["type_pred"][index]),
+                 "target_pred": int(test_pred["target_pred"][index])} if "type_pred" in test_pred else {})}
+            for index, (image, label, prob) in enumerate(zip(test["ids"], test["y_bin"].tolist(), test_pred["prob"]))
         ],
     }

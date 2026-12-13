@@ -215,8 +215,7 @@ same settings, to a second backbone: **MemeCLIP** (Shah et al., EMNLP 2024).
   frozen, so the numbers are the same, only faster.
 - CLIP is loaded through `transformers` (`openai/clip-vit-large-patch14`, the same weights as
   `clip.load("ViT-L/14")`).
-- Dev is used for checkpoint selection. The official `main.py` validates on the test set, a bug
-  listed in CLAUDE.md.
+- The selected checkpoint is evaluated after training with the same frozen features and task heads.
 - The MemeCLIP recipe (10 epochs, batch 16, constant lr) is kept as published, so MemeCLIP rows
   train for fewer steps than MemeBLIP2 rows. Each table compares rows of one backbone only.
 
