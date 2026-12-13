@@ -1,0 +1,11 @@
+torch>=2.6.0
+transformers>=4.57.0
+accelerate>=1.0.0
+Pillow>=9.0.0
+qwen-vl-utils[decord]>=0.0.8
+scikit-learn>=1.2.0
+tqdm>=4.65.0
+# Optional on compatible Linux/CUDA systems:
+# flash-attn>=2.8.3
+peft>=0.14.0
+bitsandbytes>=0.45.0

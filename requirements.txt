@@ -1,0 +1,15 @@
+# Core dependencies for the supervised baseline scripts. Install a CUDA-matched
+# PyTorch/torchvision build first if GPU execution is required.
+torch>=2.6,<3
+torchvision>=0.21,<1
+transformers>=4.57,<5
+scikit-learn>=1.7,<2
+numpy>=2.2,<3
+pandas>=2.3,<3
+Pillow>=12,<13
+pytorch-lightning>=2.6,<3
+torchmetrics>=1.9,<2
+yacs>=0.1.8
+ftfy>=6.3
+underthesea>=9.5
+clip @ git+https://github.com/openai/CLIP.git@d05afc436d78f1c48dc0dbf8e5980a9d471f35f6
